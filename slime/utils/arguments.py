@@ -1111,6 +1111,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Directory to store tensorboard logs. Default is  os.environ.get('TENSORBOARD_DIR') directory.",
             )
             parser.add_argument("--tb-experiment-name", type=str, default=None)
+            parser.add_argument(
+                "--log-per-layer-grad-norm",
+                action="store_true",
+                default=False,
+                help="Log gradient norms per layer group (embedding, each decoder layer, MoE experts/router, lm_head).",
+            )
 
             return parser
 

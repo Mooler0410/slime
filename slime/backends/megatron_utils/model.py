@@ -296,6 +296,55 @@ def forward_only(
     return rollout_data
 
 
+def compute_per_layer_grad_norms(model: Sequence[DDP]) -> dict[str, float]:
+    """Compute L2 gradient norms grouped by layer type.
+
+    Groups: embedding, per decoder layer (with MoE expert/router split),
+    lm_head, final_layernorm, and mtp.
+
+    Must be called before optimizer.step() while gradients are still available.
+    """
+    import re
+
+    squared_norms: dict[str, float] = {}
+
+    for model_chunk in model:
+        for name, param in model_chunk.named_parameters():
+            grad = getattr(param, "main_grad", None)
+            if grad is None:
+                grad = param.grad
+            if grad is None:
+                continue
+
+            sq_norm = grad.float().pow(2).sum().item()
+
+            # Classify parameter into group
+            if ".mtp." in name:
+                group = "grad_norm/mtp"
+            elif "embedding" in name:
+                group = "grad_norm/embedding"
+            elif "output_layer" in name:
+                group = "grad_norm/lm_head"
+            elif "final_layernorm" in name:
+                group = "grad_norm/final_layernorm"
+            else:
+                layer_match = re.search(r"decoder\.layers\.(\d+)\.", name)
+                if layer_match:
+                    idx = layer_match.group(1)
+                    if "mlp.experts" in name:
+                        group = f"grad_norm/layer_{idx}_moe_experts"
+                    elif "mlp.router" in name:
+                        group = f"grad_norm/layer_{idx}_moe_router"
+                    else:
+                        group = f"grad_norm/layer_{idx}"
+                else:
+                    group = "grad_norm/other"
+
+            squared_norms[group] = squared_norms.get(group, 0.0) + sq_norm
+
+    return {k: math.sqrt(v) for k, v in squared_norms.items()}
+
+
 def train_one_step(
     args: Namespace,
     rollout_id: int,
@@ -447,6 +496,11 @@ def train_one_step(
 
         check_mtp_only_grad(model, step_id)
 
+    # Compute per-layer gradient norms before optimizer.step() consumes gradients
+    per_layer_grad_norms = None
+    if getattr(args, "log_per_layer_grad_norm", False):
+        per_layer_grad_norms = compute_per_layer_grad_norms(model)
+
     if valid_step:
         # Update parameters.
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
@@ -477,8 +531,8 @@ def train_one_step(
         num_samples_or_tokens = values[0]
         for key, value in zip(keys, values[1:], strict=False):
             loss_reduced[key] = value * mpu.get_context_parallel_world_size() / num_samples_or_tokens
-        return loss_reduced, grad_norm
-    return {}, grad_norm
+        return loss_reduced, grad_norm, per_layer_grad_norms
+    return {}, grad_norm, per_layer_grad_norms
 
 
 def should_disable_forward_pre_hook(args: Namespace) -> bool:
@@ -586,7 +640,7 @@ def train(
     for step_id in range(num_steps_per_rollout):
 
         # Run training step.
-        loss_dict, grad_norm = train_one_step(
+        loss_dict, grad_norm, per_layer_grad_norms = train_one_step(
             args,
             rollout_id,
             step_id,
@@ -641,6 +695,9 @@ def train(
                 for key, val in loss_dict.items()
             }
             log_dict[f"train/{role_tag}grad_norm"] = grad_norm
+            if per_layer_grad_norms:
+                for key, val in per_layer_grad_norms.items():
+                    log_dict[f"train/{role_tag}{key}"] = val
             if args.enable_mtp_training:
                 log_dict[f"train/{role_tag}mtp_loss"] = mtp_losses
 
